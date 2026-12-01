@@ -1,0 +1,37 @@
+---
+# Refuse `--check` (dry run) on any play that can change the cluster or the control host.
+# Included as the FIRST task of every applying play; 00-preflight.yml deliberately does not
+# include it, because preflight is read-only by construction and is the supported rehearsal.
+#
+# The reason this guard exists is not conservatism. Several tasks in this tree are pinned
+# `check_mode: false`, because they are `command:` reads whose registered output the following
+# asserts depend on, and `command:` is skipped in check mode. That pin means "execute even in
+# check mode", and four of those tasks are WRITES:
+#
+#   tasks/stepdown.yml:9             rs.stepDown()        -> a real primary failover
+#   tasks/tls-activate-one.yml:19    rs.stepDown(120)     -> a real primary failover
+#   tasks/audit-log.yml:75           creates the auditRotator user
+#   playbooks/06-verify.yml:208      writes the smoke-test document
+#
+# Everything around them — the `systemd` restarts, the package swap, the encrypt legs — IS
+# skipped under `--check`. So a `--check` of 05-tls.yml would fail over the primary, stage no
+# TLS, and report it as a preview. A half-checked wipe is worse than no check.
+#
+# Safe rehearsal instead (no write, in most cases no connection at all):
+#
+#   ansible-playbook playbooks/<file>.yml --syntax-check   # parses, never contacts a host
+#   ansible-playbook playbooks/<file>.yml --list-tasks     # the real play and step order
+#   ansible-playbook playbooks/00-preflight.yml            # read-only, writes only the baseline
+#
+# On a normal run `ansible_check_mode` is False, so this assert is a no-op.
+- name: "Guard | this play refuses --check (real stepDowns would run, restarts would not)"
+  ansible.builtin.assert:
+    that:
+      - not ansible_check_mode
+    fail_msg: >-
+      Refusing to run in check mode. This play contains tasks pinned `check_mode: false`
+      (rs.stepDown(), the auditRotator user, a smoke-test write) which execute for real under
+      --check, while the restarts and package installs around them are skipped. You would get
+      a primary election and no work done. Nothing has been changed.
+      Rehearse with --syntax-check, --list-tasks, or playbooks/00-preflight.yml (read-only).
+    quiet: true

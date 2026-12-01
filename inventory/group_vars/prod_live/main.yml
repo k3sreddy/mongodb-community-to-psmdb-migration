@@ -1,0 +1,256 @@
+---
+# ── Cluster identity ────────────────────────────────────────────────────────────
+cluster_id: prod-live
+cluster_label: "PRODUCTION — db-node-1/2/3"
+replset_name: rs0
+mongo_port: 27017
+
+# Hard allow-list. Every playbook asserts its target is in here (guardrail G1b).
+# IPs only, deliberately: replica-set member NAMES are often legacy aliases that do not match the
+# inventory, so a name allow-list both rejects the real cluster and is a weak discriminator between
+# two sets that share a replica-set name. tasks/preflight-common.yml resolves every member name to
+# an IPv4 address and compares the resolved IP SET instead. (A stale `allowed_member_names` list
+# used to live here; it was removed rather than wired up, because nothing read it and it named
+# members that do not exist.)
+allowed_member_ips:
+  - 10.0.0.11
+  - 10.0.0.12
+  - 10.0.0.13
+
+# The look-alike second set. Never a target, never a member of this set.
+forbidden_member_ips:
+  - 10.0.0.21
+  - 10.0.0.22
+  - 10.0.0.23
+
+# ── Paths ───────────────────────────────────────────────────────────────────────
+db_path: /DATA/mongo
+data_mount: /DATA
+conf_file: /etc/mongod.conf
+# Measured on all three members: the running keyFile is NOT /etc/mongod.key.
+# 00-preflight asserts this matches what /etc/mongod.conf actually says, so drift fails loudly.
+key_file: /etc/mongodb/keyFiles/mongo-key
+system_log: /var/log/mongodb/mongod.log
+audit_log: /var/log/mongodb/audit.log
+nfs_backup_dir: /mnt/mongo-nfs
+backup_dir: "{{ nfs_backup_dir }}/prod-live"
+rpm_stage_dir: /root/rpm-stage
+staged_config_dir: /root
+
+# ── Version path (mirrors the previously completed migration so all clusters match) ──
+# Verify each NEVRA with: dnf --showduplicates list percona-server-mongodb
+expected_start_major: "5.0"          # running build at plan time: community 5.0.8
+target_major: "8.0"
+upgrade_hops:
+  - major: "6.0"
+    previous_major: "5.0"        # the binary/FCV you must be on before this hop
+    repo: psmdb-60
+    # The disttag (.el8) is MANDATORY, not cosmetic. dnf parses `name-version-release` and the
+    # release in this repo is `23.el8`, so the bare `6.0.29-23` resolves to NOTHING:
+    #   $ dnf -y install percona-server-mongodb-6.0.29-23
+    #   No match for argument: percona-server-mongodb-6.0.29-23
+    # Verified on all three members during rehearsal. Without this the install fails at
+    # tasks/node-upgrade.yml — AFTER mongod has been stopped and the community packages
+    # removed, i.e. as an outage rather than as a pre-stop refusal.
+    # The NVR assert below derives its expectation from this string, so it stays consistent.
+    package: "percona-server-mongodb-6.0.29-23.el8"
+    fcv_confirm: false
+  - major: "7.0"
+    previous_major: "6.0"
+    repo: psmdb-70
+    package: "percona-server-mongodb-7.0.40-22.el8"   # disttag mandatory — see the note on the 6.0 hop
+    fcv_confirm: true
+  - major: "8.0"
+    previous_major: "7.0"
+    repo: psmdb-80
+    package: "percona-server-mongodb-8.0.29-13.el8"   # disttag mandatory — see the note on the 6.0 hop
+    fcv_confirm: true
+psmdb_repos: [psmdb-60, psmdb-70, psmdb-80]
+obsolete_repos: [psmdb-50]
+
+# ── Capacity / rollback gates ───────────────────────────────────────────────────
+min_nfs_free_gb: 10           # 00: the key DR copy only — no backup archive is written by this change
+min_nfs_backup_free_gb: 2000  # 01 (OPTIONAL, not part of this change): a full dump needs ~2 TB
+min_data_free_pct: 25         # a wipe+resync must never run on a nearly-full volume
+min_data_free_gb: 300         # absolute floor, in addition to the percentage
+rpm_stage_min_count: 4        # Phase-1 rollback is only real if the installed RPMs are on disk
+
+# Fingerprint comparison tolerance. Two members sampled seconds apart on a busily-written
+# cluster CANNOT agree exactly: on a live set the two secondaries differ by single-digit ppm
+# while both are healthy and fully in sync.
+# Exact equality therefore fails every run and proves nothing; a wide tolerance hides a real
+# divergence. 0.05% (or 250k documents, whichever is larger) sits well above write traffic and
+# far below any meaningful data loss. Replication optime lag remains the authoritative
+# "is this member behind" check — this tolerance only covers the completeness question.
+fingerprint_max_abs_delta: 250000
+fingerprint_max_rel_pct: 0.05
+# Per-DATABASE gate, separate from the total. Totals alone are too coarse: 0.05% of a large
+# cluster is hundreds of thousands of documents, so losing a mid-sized collection would pass.
+# Each database is compared on its own with a much tighter rule — 100k absolute floor or 0.01%,
+# whichever is larger.
+#
+# Both numbers are sized from measurement, not taste (two secondaries sampled together, and
+# consecutive fingerprints taken on the same member):
+#   * two IMMEDIATE CONSECUTIVE fingerprints on the SAME member differ by tens of thousands of
+#     documents in a single database — `collStats.count` on a secondary is not a snapshot;
+#   * the two secondaries, sampled at one moment, differ by less than that on any one database.
+# So a per-database tolerance set at the measured noise floor would fail on noise alone.
+# 100k sits comfortably above that noise and still flags a loss the total gate would absorb.
+#
+# HONEST DETECTION FLOOR of this method: roughly 100k documents in one database, 250k in total.
+# Anything smaller is below its resolution. That is why the database-set identity check, replica
+# health, optime lag and the per-leg "resyncing member reached SECONDARY" gate exist alongside it.
+fingerprint_db_max_abs_delta: 100000
+fingerprint_db_max_rel_pct: 0.01
+mongo_bin: /usr/bin/mongod    # copied aside per node before the package swap
+
+# ── At-rest encryption ──────────────────────────────────────────────────────────
+encryption_key_file: /etc/mongo-enc.key
+encryption_cipher: AES256-GCM
+encryption_key_bytes: 32     # RAW 32 bytes. Hex text is rejected by PSMDB.
+# Order matters: first leg must be LOGICAL (only unencrypted source available),
+# every later leg is FCBIS from an already-encrypted member. Primary goes last.
+encrypt_sequence:
+  - { host: mongo3, method: logical }
+  - { host: mongo1, method: fcbis, source: mongo3 }
+  - { host: mongo2, method: fcbis, source: mongo3 }
+# A wipe + initial sync of the full data volume takes 1–3 h. The default wait budget (15 min) is for a
+# restart, not a resync — the encryption legs use these instead.
+resync_wait_retries: 960      # 960 × 15 s = 4 h
+resync_wait_delay: 15
+
+# ── FCBIS tuning — written on legs 2 and 3 ONLY ─────────────────────────────────
+# Every name below was confirmed REGISTERED in /usr/bin/mongod v8.0.29-13 (reference cluster,
+# reference build) by inspecting the binary. That check matters because an unregistered setParameter
+# makes mongod REFUSE TO START — and in a leg that happens after the dbPath has been wiped.
+#
+# Percona defaults are sized for a 500 GB cluster that is not busy. This one is 684 GB under a
+# sustained write load, and the syncing node must ALSO apply the oplog backlog it accumulated
+# during the copy. With the default 300 s / 3 cycles the leg aborts and the window is lost.
+fcbis_max_lag_sec: 1800                  # default 300
+fcbis_max_cycles_without_progress: 10    # default 3
+
+# Which members may donate the files for an FCBIS leg.
+#   secondaryPreferred — chosen deliberately, not by default:
+#   * `secondary` excludes the PRIMARY in the first selection pass. On leg 1 (mongo1 wipe) there is
+#     exactly ONE secondary in the set, so if that member is momentarily ineligible — most likely
+#     lag beyond maxSyncSourceLagSecs (default 30 s) while it donates the whole data volume — there is no
+#     candidate at all. mongod logs an error, waits 1 s, restarts selection, and can exit after 10
+#     attempts. That happens with a wiped dbPath: the node is then DOWN WITH NO DATA, in a change
+#     that has no backup.
+#   * `secondaryPreferred` runs the same first pass but the relaxed second pass exists, so the worst
+#     case degrades to "the primary donates the copy" — slower, extra read load on the writable
+#     node — instead of an outage.
+#   * `primaryPreferred` (the engine default for voting members) would never use a secondary and
+#     puts every copy on the primary, which is the load this plan exists to avoid.
+# Upstream: initialSyncSourceReadPreference is a MongoDB server parameter; it is NOT in the Percona
+# 8.0.12-4 manual, whose FCBIS table lists only five parameters (checked in the manual, pages 207-208).
+# It takes precedence over rs.conf().settings.chainingAllowed during initial sync, so chaining does
+# not need to be checked. See README §5B.
+fcbis_source_read_pref: secondaryPreferred
+
+# The exact strings the 8.0.29 binary logs, taken from the binary itself (strings /usr/bin/mongod).
+# NOTE THE HYPHEN in the first one: an earlier draft of tasks/encrypt-leg.yml grepped
+# "File copy based initial sync" (no hyphen), which matches nothing on any build — a gate that
+# silently reads zero forever. scripts/audit.py check 13 now rejects that literal.
+fcbis_log_marker: "File copy-based initial sync"                                    # positive
+fcbis_log_token: "FCBIS"                                                            # positive
+fcbis_log_fallback: "Falling back to logical initial sync"                           # NEGATIVE
+fcbis_log_no_support: "Support for the file copy-based"                              # NEGATIVE (build lacks it)
+fcbis_log_bad_source: "sync source does not support file copy-based initial sync"    # NEGATIVE
+
+# ── TLS (phase 3) ───────────────────────────────────────────────────────────────
+tls_dir: /etc/mongo-tls
+tls_cert: "{{ tls_dir }}/server.pem"
+tls_ca: "{{ tls_dir }}/ca.crt"
+tls_mode: preferTLS          # END STATE of this change: TLS accepted AND plaintext accepted.
+                             # requireTLS is a separate change (needs every app on tls=true).
+tls_cert_src_dir: "{{ playbook_dir | dirname }}/artifacts/tls"   # written by scripts/issue-certs.sh
+
+# ── Verification helpers ────────────────────────────────────────────────────────
+# Per-DB document-count fingerprint (guardrail G6). Kept here as a block scalar so the
+# quotes inside the JavaScript never collide with YAML/Jinja quoting.
+#
+# Two things here are load-bearing, both measured against the live secondaries:
+#   * read preference BEFORE any admin command. `listDatabases` is primary-only; on a secondary
+#     it returns {ok:0, errmsg:"not master and slaveOk=false"} — a document with no .databases —
+#     and the old JS then threw "TypeError: ....databases is undefined" and exited non-zero.
+#     The fingerprint deliberately runs on secondaries (never load the primary), so without
+#     this the gate can never produce a number.
+#     WHICH call matters, and this is the mongosh migration trap (measured live):
+#     `setSecondaryOk()` still WORKS under mongosh but prints
+#       "DeprecationWarning: .setSecondaryOk() is deprecated. Use .setReadPref(...) instead"
+#     TO STDOUT, before the JSON. rc stays 0, so the task looks fine and only the downstream
+#     `| from_json` dies — "Expecting value: line 1 column 1 (char 0)". The legacy `mongo` shell
+#     printed nothing, so this passed under the legacy `mongo` shell and failed under mongosh, i.e.
+#     exactly when 00b-bootstrap put mongosh on the PATH ahead of `mongo`. Fix: prefer setReadPref
+#     when the shell offers it (mongosh AND mongo 4.4+ both do), fall back to setSecondaryOk for
+#     an older legacy shell. Verified pure-JSON on mongo1/mongo2/mongo3 before the window opened.
+#   * collStats.count, NOT countDocuments({}). collStats reads the WiredTiger table count and
+#     completes in seconds; countDocuments does a full aggregation scan over every document in
+#     every collection. The fingerprint is taken before AND after every encryption leg, so the
+#     difference is minutes vs. hours per run.
+fingerprint_js: |
+  try { var _m = db.getMongo(); if (typeof _m.setReadPref === 'function') { _m.setReadPref('secondaryPreferred'); } else { _m.setSecondaryOk(); } } catch (e) { try { db.getMongo().setSlaveOk(); } catch (e2) {} }
+  const skip=['admin','local','config'];
+  const out={}; let total=0;
+  db.adminCommand({listDatabases:1}).databases
+    .filter(d=>skip.indexOf(d.name)===-1)
+    .forEach(d=>{
+      const s=db.getSiblingDB(d.name);
+      const colls=s.getCollectionNames();
+      // system.profile is INSTANCE-LOCAL, not replicated: the profiler writes it on
+      // this mongod only. The manual confirms it -- modifying system.profile on a
+      // secondary requires stopping that secondary and running it standalone, which
+      // a replicated collection would never require. So a database holding nothing
+      // else legitimately differs member-to-member and MUST NOT take part in the
+      // completeness gate, or a harmless leftover profiler collection is reported
+      // as a missing database (observed on a sampled pair: present on one secondary,
+      // absent on the other, because the sampled pair changes when the primary does).
+      // Any database with real data has at least one other collection and is still
+      // compared in full -- this does not weaken the gate for its intended case.
+      if (colls.length===0 || colls.every(c=>c==='system.profile')) return;
+      let n=0;
+      colls.filter(c=>c!=='system.profile').forEach(c=>{
+        try { n += s.runCommand({collStats:c}).count; } catch(e) {}
+      });
+      out[d.name]=n; total+=n;
+    });
+  print(JSON.stringify({total:total,perDb:out}));
+
+# ── Audit log (W3) — configured by playbooks/05a-audit-log.yml ──────────────────
+# Why this is code and not a checklist item: the previous estate did it by hand, and a manual step
+# performed at 02:00 is not a control. It also costs no extra restart — mongod reads `auditLog`
+# only at startup, and 05-tls already restarts all three members in W3, so the config written by
+# 05a is activated by that rollout. 05-tls refuses to roll if 05a did not run.
+audit_enabled: true
+audit_format: JSON
+# THE FILTER IS THE VOLUME LEVER. Empty string = full fidelity: every authorization check is
+# logged, which at this cluster's write rate (~340/s) is multi-GB/day on the system volume.
+# The default records the security-relevant event types only: authentication, user/role changes,
+# DDL, index changes, shutdown, replica-set reconfig, log rotation. Set `audit_filter: ""` to match
+# a full-fidelity policy — and raise the disk gate in 00-preflight if you do.
+audit_filter: >-
+  { atype: { $in: [ "authenticate", "createUser", "dropUser", "updateUser",
+  "dropAllUsersFromDatabase", "grantRolesToUser", "revokeRolesFromUser", "createRole",
+  "updateRole", "dropRole", "dropAllRolesFromDatabase", "grantPrivilegesToRole",
+  "revokePrivilegesFromRole", "createCollection", "dropCollection", "createDatabase",
+  "dropDatabase", "createIndex", "dropIndex", "renameCollection", "collMod", "shutdown",
+  "replSetReconfig", "auditLogRotate" ] } }
+log_rotate_trigger_bytes: 1073741824     # 1 GiB — rotate when audit.log OR mongod.log exceeds it
+log_retention_days: 7                    # rotated files older than this are deleted
+audit_max_total_gb: 20                   # hard cap on rotated audit volume (oldest deleted first)
+audit_rotate_check_minutes: 10           # cron cadence for the size check + purge
+audit_rotate_script: /usr/local/sbin/mongo-audit-logrotate
+audit_rotate_pw_file: /root/.mongo-audit-rotator.pw
+audit_cron_file: /etc/cron.d/mongo-audit-logrotate
+audit_rotate_selftest: true              # 06-verify forces one rotation to prove it really rotates
+
+# ── Network exposure — DECIDED, deliberately NOT managed here ────────────────
+# bindIp stays 0.0.0.0. No playbook merges net.bindIp: it is recorded in the baseline/verify
+# reports and otherwise left alone. Rationale and compensating controls: README §11, accepted
+# risk R3. Tightening it is a separate change that needs the real app-subnet list, and it must not
+# land in the same window as the version/encryption/TLS work.
+bind_ip: "0.0.0.0"
+bind_ip_managed: false
+

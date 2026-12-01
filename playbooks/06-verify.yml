@@ -1,0 +1,504 @@
+---
+# ── W3-ONLY PLAYBOOK ───────────────────────────────────────────────────────────────────────────
+# This playbook verifies the FINAL Window-3 state only: 8.0 binary, encryption-at-rest (W2),
+# TLS on every member (W3) and the audit log (W3, 05a-audit-log.yml). Run it once, at the end.
+# For the W1/W2 checkpoints run playbooks/00-preflight.yml instead — it is read-only and asserts
+# the version ladder, replica health and the document fingerprint. Running this playbook before
+# W3 would fail with misleading TLS/encryption errors while the migration is in fact healthy.
+# 06 — Verify and report. Read-only except for the smoke-test database it creates and drops.
+# Produces artifacts/verify-<stamp>.json — the change record and the audit evidence; the
+# human-readable summary is printed by the final "06 | report" play (there is no .md writer).
+- name: "06 | per-node verification"
+  hosts: prod_live
+  gather_facts: false
+  # Every step below runs after the community packages are removed, and the legacy `mongo`
+  # binary belongs to them. Refuse to start unless mongosh is present (preflight-common.yml).
+  vars:
+    require_mongosh: true
+  tasks:
+    - name: "06 | check-mode guard (see tasks/no-check.yml)"
+      ansible.builtin.include_tasks: ../tasks/no-check.yml
+
+    - name: "06 | identity, membership and health"
+      ansible.builtin.include_tasks: ../tasks/preflight-common.yml
+
+    # W3-only gate, placed after the preflight include so mongo_build/mongo_fcv are defined but
+    # before any TLS/encryption/audit assert below. Without it, a W1/W2 run dies on the first
+    # TLS assert with "TLS connection failed" while nothing is actually wrong with the cluster —
+    # the operator needs to be told to use 00-preflight.yml for W1/W2 checkpoints instead.
+    - name: "06 | W3-only gate (refuse to verify an incomplete migration)"
+      ansible.builtin.assert:
+        that:
+          - mongo_build.version is search('^' ~ (target_major | regex_escape))
+        fail_msg: >-
+          {{ inventory_hostname }}: 06-verify is W3-only — it asserts the end state
+          ({{ target_major }} + encryption-at-rest + TLS + audit log) and must not be used as the
+          W1/W2 checkpoint. Detected version: {{ mongo_build.version }} (target {{ target_major }}).
+          Windows 1-2 are not complete: run playbooks/00-preflight.yml for the W1/W2 checkpoint
+          (read-only — asserts the version ladder, replica health and the document fingerprint).
+        quiet: true
+
+    # Recorded, never asserted: bindIp is deliberately left at 0.0.0.0 in this change (README §11,
+    # accepted risk R3). It is captured so the change record states the actual exposure instead of
+    # leaving it to memory.
+    - name: "06 | record the listening address"
+      ansible.builtin.slurp:
+        src: "{{ conf_file }}"
+      register: verify_conf
+
+    - name: "06 | record bindIp"
+      ansible.builtin.set_fact:
+        bind_ip_observed: "{{ (verify_conf.content | b64decode | from_yaml).net.bindIp | default('unset') }}"
+
+    - name: "06 | encryption status"
+      ansible.builtin.command:
+        argv: "{{ mongo_base_argv + ['127.0.0.1:' ~ (mongo_port | string) ~ '/admin', '--eval', 'JSON.stringify(db.serverStatus().encryptionAtRest)'] }}"
+      register: enc
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: "06 | transport security"
+      ansible.builtin.command:
+        argv: "{{ mongo_base_argv + ['127.0.0.1:' ~ (mongo_port | string) ~ '/admin', '--eval', 'JSON.stringify(db.serverStatus().transportSecurity)'] }}"
+      register: transport
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: "06 | TLS path must work"
+      ansible.builtin.command:
+        argv: "{{ mongo_base_argv + ['127.0.0.1:' ~ (mongo_port | string) ~ '/admin', '--tls', '--tlsCAFile', tls_ca, '--eval', 'print(\"TLS-OK\")'] }}"
+      register: tls_probe
+      changed_when: false
+      check_mode: false
+      no_log: true
+      failed_when: false
+
+    - name: "06 | non-TLS path must work too (end state = TLS and plaintext both accepted)"
+      ansible.builtin.command:
+        argv: "{{ mongo_base_argv + ['127.0.0.1:' ~ (mongo_port | string) ~ '/admin', '--eval', 'print(\"PLAINTEXT-OK\")'] }}"
+      register: plaintext_probe
+      changed_when: false
+      check_mode: false
+      no_log: true
+      failed_when: false
+
+    - name: "06 | both transports must be available on every member"
+      ansible.builtin.assert:
+        that:
+          - "'TLS-OK' in tls_probe.stdout"
+          - (tls_mode | default('preferTLS')) != 'preferTLS' or 'PLAINTEXT-OK' in plaintext_probe.stdout
+        fail_msg: >-
+          {{ inventory_hostname }}: tls={{ 'PASS' if 'TLS-OK' in tls_probe.stdout else 'FAIL' }},
+          plaintext={{ 'PASS' if 'PLAINTEXT-OK' in plaintext_probe.stdout else 'FAIL' }}. This change
+          requires TLS *and* non-TLS to be accepted; a plaintext-only or TLS-only server breaks either
+          the apps that have migrated or the ones that have not.
+        quiet: true
+
+    - name: "06 | fingerprint (secondaries only — never load the primary)"
+      ansible.builtin.command:
+        argv: "{{ mongo_base_argv + ['127.0.0.1:' ~ (mongo_port | string) ~ '/admin', '--eval', fingerprint_js] }}"
+      register: fingerprint
+      changed_when: false
+      check_mode: false
+      no_log: true
+      when: not (mongo_hello.isWritablePrimary | default(true))
+
+    - name: "06 | target build and FCV"
+      ansible.builtin.assert:
+        that:
+          - mongo_build.version is search('^' ~ (target_major | regex_escape))
+          - mongo_fcv | string is search('^' ~ (target_major | regex_escape))
+          - mongo_rs_status.members | selectattr('health', 'equalto', 1) | list | length == 3
+        fail_msg: >-
+          {{ inventory_hostname }}: version={{ mongo_build.version }} fcv={{ mongo_fcv }} health
+          {{ mongo_rs_status.members | map(attribute='health') | list }}.
+        quiet: true
+
+    - name: "06 | encryption must be on for every member"
+      ansible.builtin.assert:
+        that:
+          - (enc.stdout | from_json).encryptionEnabled | default(false)
+          - (enc.stdout | from_json).encryptionCipherMode == encryption_cipher
+        fail_msg: "{{ inventory_hostname }} is not encrypted: {{ enc.stdout | default('no output') }}"
+        quiet: true
+
+    # ── Audit log (W3) ──────────────────────────────────────────────────────────────────────────
+    # Three different questions, because each one has its own silent failure:
+    #   1. did the RUNNING process accept the block? A config grep proves only that a file was
+    #      written: an unknown key makes mongod refuse to start, and a block written after the
+    #      process started is simply ignored.
+    #   2. is it writing, and in JSON?
+    #   3. does rotation actually rotate the AUDIT file? `logRotate: 1` may rotate only mongod.log
+    #      and still return ok — a cron that never rotates looks exactly like one that works.
+    - name: "06 | audit log as parsed by the running process"
+      ansible.builtin.command:
+        argv: "{{ mongo_base_argv + ['127.0.0.1:' ~ (mongo_port | string) ~ '/admin', '--eval', 'JSON.stringify(db.adminCommand({getCmdLineOpts:1}).parsed.auditLog || null)'] }}"
+      register: audit_opts
+      changed_when: false
+      check_mode: false
+      no_log: true
+      when: audit_enabled | default(false) | bool
+
+    - name: "06 | audit log file"
+      ansible.builtin.stat:
+        path: "{{ audit_log }}"
+      register: audit_file
+      when: audit_enabled | default(false) | bool
+
+    - name: "06 | audit records must parse as JSON with the expected shape"
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_python_interpreter }}"
+          - "-c"
+          - |
+            import json, sys
+            ok = False
+            with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:
+                for line in fh.read().splitlines()[-50:]:
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    ok = ok or ("atype" in d and "ts" in d)
+            print("JSON-OK" if ok else "JSON-SHAPE-BAD")
+          - "{{ audit_log }}"
+      register: audit_json
+      changed_when: false
+      check_mode: false
+      when: audit_enabled | default(false) | bool
+
+    - name: "06 | rotation script and cron must be installed"
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ audit_rotate_script }}"
+        - "{{ audit_cron_file }}"
+      register: audit_install
+      when: audit_enabled | default(false) | bool
+
+    - name: "06 | force one rotation"
+      ansible.builtin.command:
+        argv: [/usr/bin/bash, "{{ audit_rotate_script }}"]
+      environment:
+        FORCE: "1"
+      register: audit_selftest
+      changed_when: true
+      when:
+        - audit_enabled | default(false) | bool
+        - audit_rotate_selftest | default(true) | bool
+
+    - name: "06 | audit log gates"
+      ansible.builtin.assert:
+        that:
+          - (audit_opts.stdout | from_json) is not none
+          - (audit_opts.stdout | from_json).destination == 'file'
+          - (audit_opts.stdout | from_json).format == audit_format
+          - (audit_opts.stdout | from_json).path == audit_log
+          - audit_file.stat.exists
+          - audit_file.stat.size | int > 0
+          - "'JSON-OK' in audit_json.stdout"
+          - "'ROTATE-OK' in audit_selftest.stdout"
+          - audit_install.results | selectattr('stat.exists') | list | length == 2
+        fail_msg: >-
+          The audit log is not working on {{ inventory_hostname }}.
+          running-config={{ audit_opts.stdout | default('no output') }},
+          file={{ audit_file.stat | default({}) }},
+          json={{ audit_json.stdout | default('not run') | trim }},
+          rotation={{ audit_selftest.stdout | default('not run') | trim }},
+          installed={{ audit_install.results | map(attribute='stat.exists') | list | default([]) }}.
+        quiet: true
+      when: audit_enabled | default(false) | bool
+
+- name: "06 | smoke test through the real replica-set path (primary write → secondary read → cleanup)"
+  hosts: mongo3
+  gather_facts: false
+  vars:
+    require_mongosh: true
+    smoke_db: "_ops_migration_smoke"
+  tasks:
+    - name: "06 | check-mode guard (see tasks/no-check.yml)"
+      ansible.builtin.include_tasks: ../tasks/no-check.yml
+
+    - name: "06 | stabilise the smoke token"
+      # now() re-evaluates on EVERY access: the write and the read are separate tasks seconds
+      # apart, so an inline `{{ now() }}` in a play var would compute DIFFERENT tokens for the
+      # two and the read could never match. set_fact renders it exactly once.
+      ansible.builtin.set_fact:
+        smoke_token: "migration-smoke-{{ now(fmt='%Y%m%d%H%M%S') }}"
+
+    - name: "06 | write a marker document to the primary"
+      # Upsert + retry: this write runs immediately after the audit-gate forced rotation
+      # — a gzip burst on all three members — so a transient stall must retry instead of
+      # failing the window. replaceOne+upsert keeps retries idempotent (same _id: a retry
+      # after a partial success cannot hit duplicate-key).
+      # Variables are CONCATENATED into the JS string, never written as `{{ smoke_db }}` inside
+      # this expression: a nested template inside an outer `{{ ... }}` is left LITERAL by
+      # single-pass templating, mongosh rejects `{{ smoke_db }}` as an invalid database name,
+      # and the write silently never happens while `changed_when: true` reports success.
+      # writeConcern w:majority: the ack must mean "a majority accepted it"; db.hello().primary
+      # rides along in stdout so a failure report shows WHERE the write was attempted.
+      ansible.builtin.command:
+        argv: "{{ mongo_rs_argv + ['--eval', 'const t = db.getSiblingDB(\"' + smoke_db + '\").t; t.replaceOne({_id:\"' + smoke_token + '\"}, {_id:\"' + smoke_token + '\", at:new Date()}, {upsert:true, writeConcern:{w:\"majority\"}}); print(\"WROTE \" + db.hello().primary)'] }}"
+      register: smoke_write
+      changed_when: true
+      no_log: true
+      failed_when: false
+      until: "'WROTE' in smoke_write.stdout"
+      retries: 12
+      delay: 5
+
+    - name: "06 | the marker write must have succeeded"
+      # failed_when:false masks an exhausted retry loop as `changed` — a green write can be a
+      # write that never executed — so the ack is asserted HERE, before any read gate can blame
+      # replication for it.
+      ansible.builtin.assert:
+        that:
+          - "'WROTE' in smoke_write.stdout"
+        fail_msg: >-
+          The smoke write never succeeded on {{ inventory_hostname }} — the marker was not
+          created (mongosh rc={{ smoke_write.rc }}). Do not read a later failure as a
+          replication problem; the write path itself is broken.
+        quiet: true
+
+    - name: "06 | read it back from THIS secondary (proves replication, not just a local write)"
+      # Concatenation, NOT `{{ smoke_db }}` inside this expression: a nested template inside an
+      # outer `{{ ... }}` stays literal under single-pass templating and mongosh rejects it — the
+      # read would fail for a reason that has nothing to do with replication.
+      # setReadPref("secondary") forces the read off the primary; w:majority on the write means
+      # if this fails, the marker genuinely did not replicate.
+      ansible.builtin.command:
+        argv: "{{ mongo_base_argv + ['127.0.0.1:' ~ (mongo_port | string) ~ '/admin', '--eval', 'db.getMongo().setReadPref(\"secondary\"); print(JSON.stringify(db.getSiblingDB(\"' + smoke_db + '\").t.findOne({_id:\"' + smoke_token + '\"})))'] }}"
+      register: smoke_read
+      changed_when: false
+      check_mode: false
+      no_log: true
+      until: smoke_token in smoke_read.stdout
+      retries: 20
+      delay: 3
+      failed_when: false
+
+    - name: "06 | the read command itself must have worked"
+      # failed_when:false masks an exhausted retry loop as ok — assert rc==0 so a malformed
+      # command (the literal-template class) cannot masquerade as a replication failure.
+      ansible.builtin.assert:
+        that:
+          - smoke_read.rc == 0
+        fail_msg: >-
+          The smoke read command itself failed on {{ inventory_hostname }}
+          (rc={{ smoke_read.rc }}): the gate did not test replication at all.
+        quiet: true
+
+    - name: "06 | the marker must have replicated"
+      ansible.builtin.assert:
+        that:
+          - smoke_token in smoke_read.stdout
+        fail_msg: >-
+          The marker written to the primary was not visible on {{ inventory_hostname }}.
+          Replication is broken — do not close the window.
+        quiet: true
+
+    - name: "06 | plaintext-leak scan (sampled: 10 newest data files must not contain the token)"
+      # INDICATIVE ONLY. WiredTiger block compression can hide a plaintext token, so a PASS here
+      # does not prove encryption — the authoritative check is serverStatus().encryptionAtRest
+      # plus the pre/post-migration differential scan described in the reference runbook.
+      ansible.builtin.shell: |
+        # $NF, not -F: $2: grep -c prints "file:N" for multi-file input but a bare "N" when it
+        # sees only one file, so $2 is empty and the sum reads 0 — a false PASS on a leak assert.
+        hits=$(ls -t {{ db_path }}/collection-*.wt 2>/dev/null | head -10 | xargs grep -a -c "{{ smoke_token }}" 2>/dev/null | awk '{s+=$NF} END {print s+0}')
+        echo "PLAINTEXT_HITS=$hits"
+      register: leak_scan
+      changed_when: false
+      check_mode: false
+
+    - name: "06 | no plaintext leak on {{ inventory_hostname }}"
+      ansible.builtin.assert:
+        that:
+          - "'PLAINTEXT_HITS=0' in leak_scan.stdout"
+        fail_msg: >-
+          The smoke token is readable in plaintext in {{ db_path }} on {{ inventory_hostname }}.
+          At-rest encryption is not effective — treat as an incident.
+        quiet: true
+
+    - name: "06 | cleanup the smoke database"
+      # Concatenation (same nested-template rule as write/read); `until DROPPED` so a silent
+      # mongosh failure cannot leave the smoke DB behind while reporting `changed`.
+      ansible.builtin.command:
+        argv: "{{ mongo_rs_argv + ['--eval', 'db.getSiblingDB(\"' + smoke_db + '\").dropDatabase(); print(\"DROPPED\")'] }}"
+      register: smoke_drop
+      changed_when: true
+      no_log: true
+      failed_when: false
+      until: "'DROPPED' in smoke_drop.stdout"
+      retries: 3
+      delay: 5
+
+    - name: "06 | the smoke database must actually be gone"
+      ansible.builtin.assert:
+        that:
+          - "'DROPPED' in smoke_drop.stdout"
+        fail_msg: >-
+          Cleanup of {{ smoke_db }} failed on {{ inventory_hostname }}
+          (rc={{ smoke_drop.rc }}) — remove it manually before closing the window.
+        quiet: true
+
+- name: "06 | report"
+  hosts: localhost
+  gather_facts: false
+  # Same reason as 00-preflight: implicit localhost sees only group 'all', while cluster identity
+  # and the fingerprint tolerance live in group_vars/prod_live/. Loaded explicitly so the report
+  # and the tolerance gate resolve instead of failing as undefined.
+  vars_files:
+    - "{{ playbook_dir }}/../inventory/group_vars/prod_live/main.yml"
+  vars:
+    artifact_glob: "{{ artifact_dir }}/baseline-*.json"
+  tasks:
+    - name: "06 | check-mode guard (see tasks/no-check.yml)"
+      ansible.builtin.include_tasks: ../tasks/no-check.yml
+
+    - name: "06 | locate the Phase-0 baseline"
+      ansible.builtin.set_fact:
+        baseline_files: "{{ query('fileglob', artifact_glob) | sort }}"
+
+    - name: "06 | load the baseline"
+      ansible.builtin.set_fact:
+        baseline: "{{ (lookup('file', baseline_files | last) | from_json) if baseline_files | length > 0 else {} }}"
+
+    - name: "06 | collect current state"
+      # NOTE: the Jinja below is inside a `>-` folded scalar, so YAML comments cannot appear
+      # inside it — characters there are literal template text. Hence `none`, not `null`
+      # (`null` is not a Jinja literal and yields Undefined), and the guard tests `.stdout`
+      # (a SKIPPED task still registers its variable, so `is defined` is true for the primary).
+      ansible.builtin.set_fact:
+        verify_hosts: >-
+          {{ (verify_hosts | default([])) + [{
+            'host': item,
+            'ip': hostvars[item].ansible_host,
+            'role': (hostvars[item].mongo_hello.isWritablePrimary | default(false)) | ternary('PRIMARY', 'SECONDARY'),
+            'version': hostvars[item].mongo_build.version,
+            'psmdb': hostvars[item].mongo_build.psmdbVersion | default('n/a'),
+            'fcv': hostvars[item].mongo_fcv,
+            'encryption': (hostvars[item].enc.stdout | from_json),
+            'transport': (hostvars[item].transport.stdout | from_json),
+            'tls_mode': tls_mode | default('preferTLS'),
+            'tls_probe': 'PASS' if 'TLS-OK' in hostvars[item].tls_probe.stdout else 'FAIL',
+            'plaintext_probe': 'PASS' if 'PLAINTEXT-OK' in hostvars[item].plaintext_probe.stdout else 'FAIL',
+            'fingerprint': ((hostvars[item].fingerprint.stdout | from_json).total
+                             if (hostvars[item].fingerprint.stdout is defined) else none),
+            'fingerprint_per_db': ((hostvars[item].fingerprint.stdout | from_json).perDb
+                             if (hostvars[item].fingerprint.stdout is defined) else none),
+            'audit_running': (hostvars[item].audit_opts.stdout | default('n/a')),
+            'audit_file_bytes': (hostvars[item].audit_file.stat.size
+                             if (hostvars[item].audit_file.stat is defined) else none),
+            'audit_json_shape': (hostvars[item].audit_json.stdout | default('not run') | trim),
+            'audit_rotation_selftest': (hostvars[item].audit_selftest.stdout | default('not run') | trim),
+            'bind_ip': (hostvars[item].bind_ip_observed | default('not recorded'))
+          }] }}
+      loop: "{{ groups['prod_live'] }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: "06 | collect member fingerprint values"
+      # Exact equality across members is NOT a valid gate on a live cluster: writes land between
+      # two members' samples, so two healthy secondaries can differ by single-digit ppm. The
+      # spread is therefore compared against the same tolerance 00-preflight uses, while the
+      # baseline guard stays strict in the loss direction: current must never be BELOW the
+      # Phase-0 baseline.
+      ansible.builtin.set_fact:
+        fp_values: >-
+          {{ verify_hosts | selectattr('fingerprint', 'ne', none)
+             | map(attribute='fingerprint') | map('int') | list }}
+
+    - name: "06 | reference fingerprint, spread and tolerance"
+      ansible.builtin.set_fact:
+        baseline_total: "{{ baseline.fingerprint_total | default('unknown') }}"
+        current_total: "{{ (fp_values | max) if fp_values | length > 0 else 'unknown' }}"
+        fp_spread: "{{ ((fp_values | max) - (fp_values | min)) if fp_values | length > 0 else 'unknown' }}"
+        fp_tolerance: >-
+          {{ ([fingerprint_max_abs_delta | int,
+              (((fp_values | min | int) * (fingerprint_max_rel_pct | float)) / 100) | int] | max)
+             if fp_values | length > 0 else 0 }}
+
+    - name: "06 | fingerprints must agree within tolerance, and must not have lost documents"
+      ansible.builtin.assert:
+        that:
+          - fp_values | length >= 1
+          - (fp_spread | int) <= (fp_tolerance | int)
+          - baseline_total == 'unknown' or (current_total | int) >= (baseline_total | int)
+        fail_msg: >-
+          Fingerprint check failed: baseline={{ baseline_total }}, current={{ current_total }},
+          spread={{ fp_spread }}, tolerance={{ fp_tolerance }}
+          (members: {{ verify_hosts | map(attribute='host') | zip(verify_hosts | map(attribute='fingerprint')) | map('join', '=') | join(', ') }}).
+          A spread beyond tolerance is a replication divergence; a NEGATIVE delta against the
+          baseline is data loss — escalate.
+        quiet: true
+
+    # Per-database, because a total-level tolerance would hide the loss of a whole
+    # collection. Same rule as 00-preflight: 0.01% relative with a 100k floor — sized from measured noise.
+    - name: "06 | collect the sampled per-database maps and their name set"
+      ansible.builtin.set_fact:
+        fp_perdb: "{{ verify_hosts | selectattr('fingerprint_per_db', 'ne', none)
+                      | map(attribute='fingerprint_per_db') | list }}"
+        fp_dbnames: >-
+          {{ verify_hosts | selectattr('fingerprint_per_db', 'ne', none)
+             | map(attribute='fingerprint_per_db') | map('dictsort') | map('map', attribute=0)
+             | flatten | unique | sort | list }}
+
+    - name: "06 | every sampled member must expose the same database set"
+      ansible.builtin.assert:
+        that:
+          - fp_perdb | map('dictsort') | map('map', attribute=0) | map('list') | map('sort')
+            | map('to_json') | unique | list | length == 1
+        fail_msg: >-
+          Members expose different database sets after the change
+          ({{ fp_perdb | map('dictsort') | map('map', attribute=0) | map('list') | map('sort') | list }}).
+          A database lost in migration or resync — escalate.
+        quiet: true
+
+    - name: "06 | per-database fingerprints must be within tolerance"
+      ansible.builtin.assert:
+        that:
+          - _db_delta | int <= _db_tolerance | int
+        fail_msg: >-
+          Database '{{ item }}' differs by {{ _db_delta }} documents across members
+          ({{ _counts }}), tolerance {{ _db_tolerance }} — real divergence or data loss. Escalate.
+        quiet: true
+      vars:
+        _counts: "{{ fp_perdb | map(attribute=item) | map('int') | list }}"
+        _db_delta: "{{ (_counts | max) - (_counts | min) }}"
+        _db_tolerance: >-
+          {{ [fingerprint_db_max_abs_delta | int,
+              (((_counts | min | int) * (fingerprint_db_max_rel_pct | float)) / 100) | int] | max }}
+      loop: "{{ fp_dbnames }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: "06 | write the verify report"
+      ansible.builtin.copy:
+        dest: "{{ artifact_dir }}/verify-{{ now(fmt='%Y%m%d-%H%M%S') }}.json"
+        mode: "0600"
+        content: |
+          {{ {
+            'cluster': cluster_id,
+            'label': cluster_label,
+            'change': change_ticket | default('n/a'),
+            'replica_set': replset_name,
+            'verified_at': now(fmt='%Y-%m-%dT%H:%M:%S'),
+            'baseline_file': baseline_files | last | default('none'),
+            'fingerprint': {'baseline': baseline_total, 'current': current_total,
+                            'spread': fp_spread, 'tolerance': fp_tolerance,
+                            'delta': ((current_total | int) - (baseline_total | int)) if baseline_total != 'unknown' else 'n/a'},
+            'hosts': verify_hosts,
+            'result': 'PASS'
+          } | to_nice_json }}
+
+    - name: "06 | human-readable summary"
+      ansible.builtin.debug:
+        msg:
+          - "PROD LIVE — {{ replset_name }} — verification PASS"
+          - "{{ verify_hosts | map(attribute='host') | zip(verify_hosts | map(attribute='version'), verify_hosts | map(attribute='role')) | map('join', ' / ') | join(' | ') }}"
+          - "Encryption: {{ verify_hosts | map(attribute='encryption') | map(attribute='encryptionCipherMode') | unique | join(',') }}"
+          - "Transport: {{ verify_hosts | map(attribute='tls_mode') | unique | join(',') }} (TLS accepted; plaintext accepted by decision)"
+          - "Documents: baseline {{ baseline_total }} → current {{ current_total }} (delta {{ ((current_total | int) - (baseline_total | int)) if baseline_total != 'unknown' else 'n/a' }}, live writes expected; member spread {{ fp_spread }} vs tolerance {{ fp_tolerance }})"
+          - "Report: {{ artifact_dir }}/verify-*.json"

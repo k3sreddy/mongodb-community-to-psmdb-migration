@@ -1,0 +1,483 @@
+---
+# One node, one major hop. Call only from a play with serial: 1.
+# Requires: hop ("6.0" | "7.0" | "8.0"), mongo_build, mongo_fcv (from preflight-common.yml)
+
+- name: "Upgrade | resolve hop definition"
+  ansible.builtin.set_fact:
+    hop_info: "{{ upgrade_hops | selectattr('major', 'equalto', hop) | first }}"
+    expected_prev_major: "{{ (upgrade_hops | selectattr('major', 'equalto', hop) | first).previous_major }}"
+
+- name: "Upgrade | {{ hop }} | never skip a hop (FCV/binary ratchet, guardrail G12)"
+  ansible.builtin.assert:
+    that:
+      # `previous_major` OR `hop`: the second alternative is what makes an interrupted window
+      # resumable. If this member's packages were already swapped and the run then died, it is
+      # on `hop` with the FCV still at `previous_major` — re-running the hop must be allowed to
+      # finish, not refused. Nothing two rungs away is ever accepted, so the ratchet still holds.
+      - mongo_build.version is search('^(' ~ (expected_prev_major | regex_escape) ~ '|' ~ (hop | regex_escape) ~ ')')
+      - mongo_fcv | string is search('^(' ~ (expected_prev_major | regex_escape) ~ '|' ~ (hop | regex_escape) ~ ')')
+    fail_msg: >-
+      {{ inventory_hostname }} runs version={{ mongo_build.version }} fcv={{ mongo_fcv }} but hop
+      {{ hop }} must start from {{ expected_prev_major }} (or resume a partial {{ hop }}).
+      Run the hops in order.
+    quiet: true
+
+- name: "Upgrade | {{ hop }} | is this member already running the target binary? (resume detection)"
+  ansible.builtin.set_fact:
+    # Used only to decide whether mongod has to be stopped. Everything else below is idempotent:
+    # re-installing the same pinned NVR is a dnf no-op ("already installed"), the config staging
+    # keeps its first copy, and re-writing the drop-in/chown/keyfile is harmless.
+    member_on_target_build: "{{ mongo_build.version is search('^' ~ (hop | regex_escape)) }}"
+
+# ── Before anything is stopped: what is installed, and what would collide? ────────
+# `%{NAME}` (bare name), NOT the default NVR. Two consumers need it this way:
+#   * G16b below diffs this list against dnf's own dry-run erase set, which prints bare
+#     names — comparing NVR `mongodb-org-server-5.0.8-1.el8.x86_64` to `mongodb-org-server`
+#     would report every package as an uncovered straggler and refuse a perfectly good hop;
+#   * `dnf remove` and `rpm -q` both accept bare names.
+- name: "Upgrade | {{ hop }} | read the installed package set"
+  ansible.builtin.command: rpm -qa --qf '%{NAME}\n'
+  register: installed_pkgs
+  changed_when: false
+  check_mode: false
+
+# `^mongodb-`, NOT `^mongodb-org`. `mongodb-database-tools` owns /usr/bin/mongodump,
+# /usr/bin/mongorestore & friends — the SAME paths percona-server-mongodb-tools ships — and it is
+# not obsoleted by PSMDB, only Conflicted. With the narrower selector it stayed installed, so the
+# PSMDB install failed with "conflicting requests" AFTER mongod had been stopped (found by hand
+# during rehearsal; guardrail G16b below now proves the removal set covers dnf's erase set pre-stop).
+# `percona-mongodb-mongosh` is deliberately NOT matched (it starts with `percona-`) — PSMDB
+# Requires it, so it must stay.
+- name: "Upgrade | {{ hop }} | classify installed packages"
+  ansible.builtin.set_fact:
+    community_pkgs: "{{ installed_pkgs.stdout_lines | select('search', '^mongodb-') | list }}"
+    psmdb_pkgs: "{{ installed_pkgs.stdout_lines | select('search', '^percona-server-mongodb') | list }}"
+
+- name: "Upgrade | {{ hop }} | package transition plan"
+  ansible.builtin.debug:
+    msg:
+      - "community (mongodb-*) present: {{ community_pkgs | length }} → {{ community_pkgs | join(', ') if community_pkgs | length else 'none' }}"
+      - "percona-server-mongodb present   : {{ psmdb_pkgs | length }}"
+      - "{{ 'Will REMOVE the community packages before installing PSMDB (they own the same files: /usr/bin/mongod, /etc/mongod.conf, /usr/bin/mongodump).' if community_pkgs | length else 'Pure Percona node — straight package upgrade.' }}"
+
+# ── Rollback material. With no data backup, this is the ONLY way back for Phase 1. ──
+- name: "Upgrade | {{ hop }} | stage the CURRENTLY INSTALLED RPM set for rollback"
+  ansible.builtin.shell: |
+    set -u
+    D="{{ rpm_stage_dir }}-{{ expected_prev_major }}"
+    mkdir -p "$D"
+    rm -f "$D/download-warnings.txt"
+    rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' | grep -i mongo | sort > "$D/installed.txt" || true
+    while read -r pkg; do
+      [ -n "$pkg" ] || continue
+      # --enablerepo=mongodb-org-5.0 is REQUIRED: the community repo file is written with
+      # enabled=0 (it exists only so rollback staging can reach the OLD packages after the
+      # Percona repos take over). Without this flag dnf cannot resolve mongodb-org-* at all
+      # and every package lands in download-warnings.txt — i.e. G15 fails on a node whose
+      # rollback set is actually fine. Verified working form on all three members during rehearsal.
+      dnf -y download --resolve --alldeps --enablerepo=mongodb-org-5.0 --destdir="$D" "$pkg" >/dev/null 2>&1 \
+        || echo "MISSING-FROM-REPO $pkg" >> "$D/download-warnings.txt"
+    done < "$D/installed.txt"
+    ls -1 "$D"/*.rpm 2>/dev/null | wc -l
+  args:
+    creates: "{{ rpm_stage_dir }}-{{ expected_prev_major }}/installed.txt"
+  register: rpm_stage
+
+- name: "Upgrade | {{ hop }} | how many rollback RPMs are actually on disk?"
+  ansible.builtin.shell: |
+    ls -1 "{{ rpm_stage_dir }}-{{ expected_prev_major }}"/*.rpm 2>/dev/null | wc -l
+  register: staged_rpm_count
+  changed_when: false
+  check_mode: false
+
+- name: "Upgrade | {{ hop }} | which rollback packages could not be downloaded?"
+  ansible.builtin.shell: |
+    cat "{{ rpm_stage_dir }}-{{ expected_prev_major }}/download-warnings.txt" 2>/dev/null || true
+  register: staged_warnings
+  changed_when: false
+  check_mode: false
+
+- name: "Upgrade | {{ hop }} | the rollback set must be real, not just a directory (guardrail G15)"
+  ansible.builtin.assert:
+    that:
+      - staged_rpm_count.stdout | int >= (rpm_stage_min_count | default(4) | int)
+      - staged_warnings.stdout | trim | length == 0
+    fail_msg: >-
+      Rollback staging on {{ inventory_hostname }} is INCOMPLETE:
+      {{ staged_rpm_count.stdout | int }} RPM(s) on disk
+      (expected >= {{ rpm_stage_min_count | default(4) }})
+      {%- if staged_warnings.stdout | trim | length > 0 %},
+      undownloadable: {{ staged_warnings.stdout | trim }}{% endif %}.
+      After this hop the binary cannot be downgraded except by reinstalling these packages —
+      and the community packages are about to be REMOVED to make room for PSMDB. Fix the repo
+      state so the installed set can be downloaded, or record an explicit override with
+      -e allow_missing_rollback=YES and a written acceptance.
+    quiet: true
+  when: allow_missing_rollback | default('') != 'YES'
+
+- name: "Upgrade | {{ hop }} | rollback staging was overridden"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: allow_missing_rollback=YES — proceeding with {{ staged_rpm_count.stdout | int }}
+      staged RPM(s) and warnings: {{ staged_warnings.stdout | trim | default('none') }}.
+      Phase-1 rollback is now best-effort.
+  when: allow_missing_rollback | default('') == 'YES'
+
+- name: "Upgrade | {{ hop }} | keep a copy of the running binary (last-resort rollback)"
+  ansible.builtin.copy:
+    src: "{{ mongo_bin }}"
+    dest: "{{ rpm_stage_dir }}-{{ expected_prev_major }}/mongod-{{ mongo_build.version }}.bin"
+    remote_src: true
+    mode: "0755"
+    force: false
+
+- name: "Upgrade | {{ hop }} | enable Percona repo for this hop only"
+  ansible.builtin.shell: |
+    percona-release enable {{ hop_info.repo }} release >/dev/null
+    {% for r in (psmdb_repos + obsolete_repos) | reject('equalto', hop_info.repo) | list %}
+    percona-release disable {{ r }} release >/dev/null || true
+    {% endfor %}
+  changed_when: true
+
+# ── D1: prove the package transaction RESOLVES while mongod is still UP ───────────
+# Every package error (bad disttag, file conflict, unexpected erase) otherwise surfaces at
+# `dnf install` — AFTER mongod has been stopped and the community packages removed, i.e. as an
+# outage instead of a pre-stop refusal. Both probes below are read-only and run before G4.
+#
+# G16a: the exact pin must resolve to an NEVRA in the now-enabled hop repo. A bare pin missing
+# its `.el8` disttag (`percona-server-mongodb-6.0.29-23`) matches NOTHING and dnf fails with
+# "No match for argument" — the precise failure B1.
+- name: "Upgrade | {{ hop }} | the package pin must resolve in the hop repo (guardrail G16a)"
+  ansible.builtin.shell: |
+    dnf -y repoquery --qf "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}" "{{ hop_info.package }}" 2>/dev/null | head -1
+  register: pin_resolve
+  changed_when: false
+  check_mode: false
+
+- name: "Upgrade | {{ hop }} | the resolved NEVRA must be the pin we asked for (guardrail G16a)"
+  ansible.builtin.assert:
+    that:
+      # Non-empty means dnf found it (the bare pin returns NOTHING — that is what catches B1);
+      # the prefix-match is a sanity check that the hit is the pin we asked for, not an
+      # unrelated package. Verified on db-node-1 during rehearsal:
+      #   .el8 pin -> percona-server-mongodb-6.0.29-23.el8.x86_64
+      #   bare pin -> (empty)
+      # The disttag is asserted outright as well, because a bare pin happens to PREFIX-MATCH
+      # the .el8 NEVRA — so the prefix test alone would pass on the very pin that breaks dnf.
+      - pin_resolve.stdout | trim | length > 0
+      - hop_info.package is search('\\.el\\d+$')
+      - pin_resolve.stdout_lines | map('trim') | reject('equalto', '') | select('search',
+          '^' ~ (hop_info.package | regex_escape) ~ '(\\.|$)') | list | length > 0
+    fail_msg: >-
+      G16a REFUSED on {{ inventory_hostname }}: dnf cannot resolve
+      '{{ hop_info.package }}' in the enabled hop repos (repoquery returned
+      '{{ pin_resolve.stdout | trim | default('', true) }}'). This is the pre-stop form of the
+      "No match for argument" failure — usually a missing .elN disttag on the pin in
+      inventory/group_vars/prod_live/main.yml. mongod is still RUNNING; nothing has been
+      stopped or removed. Fix the pin and re-run.
+    quiet: true
+
+# G16b: `--assumeno` prints the full transaction (including "Removing dependent packages:")
+# and aborts with exit 1 BEFORE changing anything, so we get dnf's own erase set for free.
+# That set must be a subset of what `community_pkgs` will actually remove — if dnf wants to
+# erase something the playbook will leave behind, the real install fails mid-stop.
+- name: "Upgrade | {{ hop }} | dry-run the transaction while mongod is still up (guardrail G16b)"
+  ansible.builtin.shell: |
+    dnf -y install --assumeno --allowerasing "{{ hop_info.package }}" 2>&1 || true
+  register: tx_dryrun
+  changed_when: false
+  check_mode: false
+
+# Parse dnf's stdout through `stdin:` — passing it through the command line would mean
+# shell-quoting megabytes of package metadata to get at a two-line list.
+- name: "Upgrade | {{ hop }} | extract the packages dnf would erase (guardrail G16b)"
+  ansible.builtin.shell: |
+    awk '
+      /^Removing dependent packages:/ { sect=1; next }
+      /^Removing:/                    { sect=1; next }
+      /^Transaction Summary/          { sect=0 }
+      /^[A-Za-z]/ && !/^[[:space:]]/ && sect==1 { sect=0 }
+      sect==1 && $1 ~ /^[a-zA-Z0-9]/ { print $1 }
+    ' | sort -u
+  args:
+    stdin: "{{ tx_dryrun.stdout }}"
+  register: dnf_erase
+  changed_when: false
+  check_mode: false
+
+- name: "Upgrade | {{ hop }} | the dry-run must actually have resolved (guardrail G16b)"
+  ansible.builtin.assert:
+    that:
+      # An EMPTY erase set is legitimate (a pure-Pearcona node), but so is dnf having failed
+      # outright — both print nothing. Distinguish them, or a broken repo would sail through
+      # G16b and only fail once mongod is stopped.
+      - "'No match for argument' not in tx_dryrun.stdout"
+      - "'Error:' not in tx_dryrun.stdout"
+      - "'Dependencies resolved.' in tx_dryrun.stdout"
+    fail_msg: >-
+      G16b REFUSED on {{ inventory_hostname }}: dnf could not even build the transaction for
+      '{{ hop_info.package }}' — mongod is still RUNNING and nothing has been removed.
+      Output tail: {{ tx_dryrun.stdout_lines | default([], true) | last | default('(empty)') }}.
+      Fix the repo state / pin and re-run.
+    quiet: true
+
+- name: "Upgrade | {{ hop }} | dnf's erase set must be covered by what we remove (guardrail G16b)"
+  ansible.builtin.assert:
+    that:
+      # Every package dnf intends to erase must be in community_pkgs (which IS removed just
+      # below). Any straggler means the real install would fail on a file conflict or an
+      # unmet requirement WHILE MONGOD IS STOPPED. Both lists are bare %{NAME} forms.
+      - (dnf_erase.stdout_lines | map('trim') | reject('equalto', '') | list | difference(community_pkgs)) | length == 0
+    fail_msg: >-
+      G16b REFUSED on {{ inventory_hostname }}: dnf's own dry-run of
+      '{{ hop_info.package }}' wants to erase
+      {{ dnf_erase.stdout_lines | map('trim') | reject('equalto', '') | list | join(', ') | default('(none parsed)', true) }},
+      but this playbook will only remove: {{ community_pkgs | join(', ') | default('(none)') }}.
+      Leftover: {{ (dnf_erase.stdout_lines | map('trim') | reject('equalto', '') | list | difference(community_pkgs)) | join(', ') | default('(none)', true) }}.
+      Installing with those still present fails on file conflicts with mongod STOPPED.
+      mongod is still running and nothing has been removed — widen the
+      `community_pkgs` selector in this file (see the ^mongodb- note) or remove the
+      straggler by hand, then re-run.
+    quiet: true
+
+# ── The point of no return for this node's binaries ───────────────────────────────
+- name: "Upgrade | {{ hop }} | save config and keyfile (guardrail G4)"
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ staged_config_dir }}/{{ item | basename }}.{{ expected_prev_major }}to{{ hop }}.bak"
+    remote_src: true
+    mode: "0600"
+    force: false
+  loop:
+    - "{{ conf_file }}"
+    - "{{ key_file }}"
+
+- name: "Upgrade | {{ hop }} | the config backup must exist before mongod is stopped"
+  ansible.builtin.stat:
+    path: "{{ staged_config_dir }}/{{ conf_file | basename }}.{{ expected_prev_major }}to{{ hop }}.bak"
+  register: conf_bak
+
+- name: "Upgrade | {{ hop }} | refuse to stop mongod without a restorable config (guardrail G4)"
+  ansible.builtin.assert:
+    that:
+      - conf_bak.stat.exists
+    fail_msg: >-
+      {{ staged_config_dir }}/{{ conf_file | basename }}.{{ expected_prev_major }}to{{ hop }}.bak
+      is missing on {{ inventory_hostname }}. The package will overwrite /etc/mongod.conf and
+      there would be nothing to restore — do not stop mongod.
+    quiet: true
+
+- name: "Upgrade | {{ hop }} | stop mongod"
+  ansible.builtin.systemd:
+    name: mongod
+    state: stopped
+  # On a resumed hop the binary is already the target one and the service may already be running
+  # the right build — stopping it again would be an extra, pointless outage window.
+  when: not member_on_target_build
+
+# Community 5.0.8 ships mongodb-org-*; PSMDB owns the same paths. Installing one over the
+# other is a dnf file-conflict failure — with mongod already stopped that is an outage.
+# NOTE: `ansible.builtin.dnf` is unusable on these hosts. The dnf python bindings are built for
+# platform-python 3.6 only, while ansible-core 2.22 requires >= 3.7 on the target (see
+# group_vars/all.yml). So packages are driven through the `dnf` CLI via argv, and the result is
+# verified with `rpm -q` — the dnf module's own idempotency is replaced by an explicit check.
+- name: "Upgrade | {{ hop }} | remove the community packages that collide with PSMDB"
+  ansible.builtin.command:
+    argv: "{{ ['dnf', '-y', 'remove', '--setopt=clean_requirements_on_remove=False'] + community_pkgs }}"
+  register: pkg_remove
+  changed_when: "'Nothing to do' not in pkg_remove.stdout"
+  when: community_pkgs | length > 0
+
+- name: "Upgrade | {{ hop }} | confirm each community package is gone"
+  ansible.builtin.command:
+    argv: [rpm, -q, "{{ item }}"]
+  loop: "{{ community_pkgs }}"
+  register: community_gone
+  changed_when: false
+  failed_when: false
+  when: community_pkgs | length > 0
+
+# With mongod already stopped, a file conflict from a half-removed package is a full outage.
+- name: "Upgrade | {{ hop }} | the removal must have completed before anything is installed"
+  ansible.builtin.assert:
+    that:
+      - item.rc is defined
+      - item.rc | int != 0
+    fail_msg: >-
+      {{ item.item }} is still installed on {{ inventory_hostname }}; installing PSMDB over it
+      fails on a file conflict while mongod is stopped. Do not continue — re-run the removal.
+    quiet: true
+  loop: "{{ community_gone.results | default([]) }}"
+
+- name: "Upgrade | {{ hop }} | install pinned PSMDB package"
+  ansible.builtin.command:
+    argv: [dnf, -y, install, "{{ hop_info.package }}"]
+  register: pkg_install
+  changed_when: "'Nothing to do' not in pkg_install.stdout"
+
+# The whole rollback plan assumes the exact pinned build. dnf will happily satisfy the request
+# with a different build if the pin is not available, so the installed NVR is asserted, not assumed.
+- name: "Upgrade | {{ hop }} | read the installed PSMDB version"
+  ansible.builtin.command:
+    argv: [rpm, -q, "--qf", "%{VERSION}-%{RELEASE}", "percona-server-mongodb"]
+  register: psmdb_installed
+  changed_when: false
+
+- name: "Upgrade | {{ hop }} | the installed build must be exactly the pinned one"
+  ansible.builtin.assert:
+    that:
+      - psmdb_installed.rc is defined
+      - psmdb_installed.rc | int == 0
+      - psmdb_installed.stdout | trim == (hop_info.package | regex_replace('^percona-server-mongodb-', ''))
+    fail_msg: >-
+      Expected {{ hop_info.package }} on {{ inventory_hostname }}, found
+      "{{ psmdb_installed.stdout | default('(not installed)') | trim }}". The rollback path and
+      the FCV gates are pinned to that build — stop and reconcile before restarting mongod.
+    quiet: true
+
+- name: "Upgrade | {{ hop }} | restore config (the package replaces /etc/mongod.conf)"
+  ansible.builtin.copy:
+    src: "{{ staged_config_dir }}/{{ conf_file | basename }}.{{ expected_prev_major }}to{{ hop }}.bak"
+    dest: "{{ conf_file }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "Upgrade | {{ hop }} | systemd PIDFile drop-in (guardrail G3)"
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/mongod.service.d/pidfile.conf
+    content: |
+      [Service]
+      PIDFile=/var/run/mongodb/mongod.pid
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "Upgrade | {{ hop }} | reload systemd"
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+# Removing mongodb-org-server can drop and recreate the mongod user with a different uid, while
+# the data files keep the OLD numeric owner. Check before paying for a recursive chown.
+- name: "Upgrade | {{ hop }} | did the mongod uid change under the data directory?"
+  ansible.builtin.shell: |
+    want=$(id -u mongod)
+    have=$(stat -c %u "{{ db_path }}")
+    echo "want=$want have=$have"
+    if [ "$want" = "$have" ]; then echo SAME; else echo DIFFERENT; fi
+  register: uid_check
+  changed_when: false
+  check_mode: false
+
+- name: "Upgrade | {{ hop }} | recursive chown only when the uid actually moved"
+  ansible.builtin.command:
+    argv: [chown, -R, mongod:mongod, "{{ db_path }}"]
+  when: "'DIFFERENT' in uid_check.stdout"
+
+- name: "Upgrade | {{ hop }} | log directory must exist and belong to mongod"
+  ansible.builtin.file:
+    path: "{{ system_log | dirname }}"
+    state: directory
+    owner: mongod
+    group: mongod
+    mode: "0755"
+
+- name: "Upgrade | {{ hop }} | keyfile ownership"
+  ansible.builtin.file:
+    path: "{{ key_file }}"
+    state: file
+    owner: mongod
+    group: mongod
+    mode: "0600"
+
+# No mode here: the data directory's existing permissions are not this change's business.
+- name: "Upgrade | {{ hop }} | data directory ownership (non-recursive)"
+  ansible.builtin.file:
+    path: "{{ db_path }}"
+    state: directory
+    owner: mongod
+    group: mongod
+
+# /run is tmpfs, and the pid directory was owned by the COMMUNITY package we just removed:
+# mongodb-org-server shipped it, PSMDB ships nothing for /var/run (verified live via
+# `rpm -ql percona-server-mongodb-server | grep var/run` → empty). So the very first start
+# after the swap died with "Cannot write pid file to /var/run/mongodb/mongod.pid: No such
+# file or directory" — mongod exited 1 while the cluster was mid-hop. Creating it is not
+# enough on its own: because /run is tmpfs it would vanish on reboot, hence the tmpfiles.d
+# drop-in as well. Use /run (not the legacy /var/run symlink) or systemd-tmpfiles warns.
+- name: "Upgrade | {{ hop }} | pid directory for mongod (PSMDB does not ship it)"
+  ansible.builtin.file:
+    path: /run/mongodb
+    state: directory
+    owner: mongod
+    group: mongod
+    mode: "0755"
+
+- name: "Upgrade | {{ hop }} | persist the pid directory across reboots (tmpfs /run)"
+  ansible.builtin.copy:
+    dest: /usr/lib/tmpfiles.d/mongod-rundir.conf
+    content: |
+      d /run/mongodb 0755 mongod mongod -
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "Upgrade | {{ hop }} | apply the tmpfiles drop-in now"
+  ansible.builtin.command:
+    argv: [systemd-tmpfiles, --create, /usr/lib/tmpfiles.d/mongod-rundir.conf]
+  changed_when: false
+
+- name: "Upgrade | {{ hop }} | start mongod"
+  ansible.builtin.systemd:
+    name: mongod
+    state: started
+    enabled: true
+
+- name: "Upgrade | {{ hop }} | 8.0 first start is slow — wait for the port to accept connections"
+  ansible.builtin.command:
+    argv: "{{ mongo_base_argv + ['127.0.0.1:' ~ (mongo_port | string) ~ '/admin', '--eval', '1'] }}"
+  register: startup_probe
+  changed_when: false
+  check_mode: false
+  no_log: true
+  until: startup_probe.rc == 0
+  retries: 40
+  delay: 10
+  failed_when: false
+
+- name: "Upgrade | {{ hop }} | fail if mongod never came up"
+  ansible.builtin.assert:
+    that:
+      - startup_probe.rc == 0
+    fail_msg: >-
+      mongod on {{ inventory_hostname }} did not accept connections within ~7 min after the
+      {{ hop }} start. Check `journalctl -u mongod -n 200`. Rollback: reinstall the staged RPM
+      set from {{ rpm_stage_dir }}-{{ expected_prev_major }} and restore the .bak config.
+    quiet: true
+
+- name: "Upgrade | {{ hop }} | verify the new build is Percona {{ hop }}"
+  ansible.builtin.command:
+    argv: "{{ mongo_base_argv + ['127.0.0.1:' ~ (mongo_port | string) ~ '/admin', '--eval', 'JSON.stringify({v:db.version(),psmdb:db.runCommand({buildInfo:1}).psmdbVersion})'] }}"
+  register: post_build
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: "Upgrade | {{ hop }} | the binary must now be Percona {{ hop }}"
+  ansible.builtin.assert:
+    that:
+      - (post_build.stdout | from_json).v is search('^' ~ (hop | regex_escape))
+      - (post_build.stdout | from_json).psmdb is defined
+    fail_msg: >-
+      Expected Percona {{ hop }} after install, got {{ post_build.stdout | default('no output') }}.
+      Do not continue — a community build on a Percona hop breaks the next one.
+    quiet: true
+
+- name: "Upgrade | {{ hop }} | this node must be back in service before the next node is touched (guardrail G7)"
+  ansible.builtin.include_tasks: wait-member-synced.yml
+  vars:
+    # A restarted member always returns as SECONDARY. Re-election of the priority-2
+    # member is verified separately by the calling playbook.
+    expected_state: 2
+    max_lag_sec: 10

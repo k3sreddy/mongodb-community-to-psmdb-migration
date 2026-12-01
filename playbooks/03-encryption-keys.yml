@@ -1,0 +1,231 @@
+---
+# 03 — Shared at-rest encryption key for this cluster (no restarts, no data touched).
+# Keys are installed on all three members but the encryption block is added to mongod.conf
+# per-leg in 04 (deviation from the reference-cluster runbook, deliberately: an up-front block makes a
+# node unstartable if it reboots before its own leg — see README §11).
+- name: "03 | decide the key of record"
+  hosts: prod_live
+  gather_facts: false
+  # Every step below runs after the community packages are removed, and the legacy `mongo`
+  # binary belongs to them. Refuse to start unless mongosh is present (preflight-common.yml).
+  vars:
+    require_mongosh: true
+  tasks:
+    - name: "03 | check-mode guard (see tasks/no-check.yml)"
+      ansible.builtin.include_tasks: ../tasks/no-check.yml
+
+    - name: "03 | window gate"
+      ansible.builtin.assert:
+        that:
+          - change_ticket is defined and change_ticket | length > 3
+          - confirm_window | default('') == 'YES'
+        fail_msg: "Refusing to run. Pass -e change_ticket=CHG-xxxx -e confirm_window=YES."
+        quiet: true
+
+    - name: "03 | identity and health"
+      ansible.builtin.include_tasks: ../tasks/preflight-common.yml
+
+    - name: "03 | is a key already installed?"
+      ansible.builtin.stat:
+        path: "{{ encryption_key_file }}"
+      register: enc_key_stat
+
+    - name: "03 | ensure the control-host artifact directory"
+      ansible.builtin.file:
+        path: "{{ artifact_dir }}"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      run_once: true
+
+    - name: "03 | count how many members already have a key"
+      ansible.builtin.set_fact:
+        key_present_count: >-
+          {{ groups['prod_live'] | map('extract', hostvars, ['enc_key_stat', 'stat', 'exists']) | list
+             | select('equalto', true) | list | length }}
+
+    - name: "03 | all-or-nothing key state must be resolved before generating anything"
+      ansible.builtin.assert:
+        that:
+          - key_present_count | int in [0, 3]
+        fail_msg: >-
+          The encryption key exists on {{ key_present_count }} of 3 members. A partially
+          installed key is worse than none — resolve it by hand before proceeding.
+        quiet: true
+      run_once: true
+
+    - name: "03 | hash any key that is already installed"
+      ansible.builtin.command:
+        argv: [sha256sum, "{{ encryption_key_file }}"]
+      register: existing_key_sha
+      changed_when: false
+      check_mode: false
+      no_log: true
+      when: enc_key_stat.stat.exists
+
+    # If this cluster is already encrypted, a differing key on one member means that member's
+    # data belongs to a different key. Copying group[0]'s key over it would destroy access.
+    - name: "03 | an existing key set must already agree before it is adopted"
+      ansible.builtin.assert:
+        that:
+          - (groups['prod_live'] | map('extract', hostvars, ['existing_key_sha', 'stdout']) | map('regex_replace', ' .*$', '') | unique | list | length) == 1
+        fail_msg: >-
+          The {{ key_present_count }} installed encryption keys do not match. Overwriting them
+          would make data encrypted under the other key unreadable. Stop and determine which key
+          owns the data before proceeding.
+        quiet: true
+      run_once: true
+      when: key_present_count | int == 3
+
+    - name: "03 | adopt the existing key (re-run safety)"
+      ansible.builtin.fetch:
+        src: "{{ encryption_key_file }}"
+        dest: "{{ artifact_dir }}/mongo-enc.key"
+        flat: true
+      delegate_to: "{{ groups['prod_live'][0] }}"
+      when: hostvars[groups['prod_live'][0]].enc_key_stat.stat.exists
+      run_once: true
+      no_log: true
+
+    # PSMDB 8.0.29+ REFUSES the raw 32-byte file that earlier builds accepted: mongod dies with
+    # "invalid data ... must be a byte string of length 32 in either raw or base64-encoded form"
+    # and starts only once the SAME material is converted to base64. The key of record is
+    # therefore base64 (44 chars, no newline) of exactly 32 raw bytes. The material is unchanged —
+    # verify with: openssl base64 -d -A -in mongo-enc.key | sha256sum
+    # `openssl base64 -A`, not `base64 -w0`: -w is a GNU flag and generation may also run on a
+    # BSD/macOS control host. No trailing newline either way — mongod rejects a wrapped file.
+    - name: "03 | generate a new key of record (base64 of 32 raw bytes)"
+      ansible.builtin.shell: |
+        set -e
+        umask 077
+        openssl rand {{ encryption_key_bytes }} | openssl base64 -A > "{{ artifact_dir }}/mongo-enc.key"
+      args:
+        creates: "{{ artifact_dir }}/mongo-enc.key"
+      delegate_to: localhost
+      when: not hostvars[groups['prod_live'][0]].enc_key_stat.stat.exists
+      run_once: true
+      no_log: true
+
+    - name: "03 | stat the key of record"
+      ansible.builtin.stat:
+        path: "{{ artifact_dir }}/mongo-enc.key"
+      register: key_of_record
+      delegate_to: localhost
+      run_once: true
+
+    # The gate must measure the DECODED material, not the file. The file is base64, so 44 bytes
+    # is the CORRECT shape and a raw 32-byte file is the broken one — a file-size gate fails a
+    # good key and passes a bad one, exactly backwards. Measured on the control host because
+    # that is where the artifact lives.
+    - name: "03 | decode the key of record so the gate can measure the material"
+      ansible.builtin.shell: |
+        set -e
+        openssl base64 -d -A -in "{{ artifact_dir }}/mongo-enc.key" | wc -c
+      register: key_decoded_bytes
+      changed_when: false
+      delegate_to: localhost
+      run_once: true
+
+    - name: "03 | key format gate (guardrail G11)"
+      ansible.builtin.assert:
+        that:
+          - key_of_record.stat.exists
+          - key_decoded_bytes.stdout | trim | int == encryption_key_bytes | int
+        fail_msg: >-
+          {{ artifact_dir }}/mongo-enc.key ({{ key_of_record.stat.size | default('missing') }} bytes)
+          decodes to {{ key_decoded_bytes.stdout | default('?') | trim }} bytes, not
+          {{ encryption_key_bytes }}. PSMDB 8.0.29+ accepts a byte string of
+          {{ encryption_key_bytes }} bytes RAW or BASE64-encoded, but it REJECTED the raw file at
+          startup, so the key of record is base64 (44 chars, no newline) of exactly
+          {{ encryption_key_bytes }} raw bytes. Convert an existing raw key in place WITHOUT
+          touching the material: openssl base64 -A -in mongo-enc.key -out mongo-enc.key.b64,
+          then mv it over. A 64-char hex string is the classic mistake (it fails at startup,
+          after the wipe).
+        quiet: true
+      run_once: true
+
+- name: "03 | distribute the key and record DR copies"
+  hosts: prod_live
+  gather_facts: false
+  # Every step below runs after the community packages are removed, and the legacy `mongo`
+  # binary belongs to them. Refuse to start unless mongosh is present (preflight-common.yml).
+  vars:
+    require_mongosh: true
+  tasks:
+    - name: "03 | check-mode guard (see tasks/no-check.yml)"
+      ansible.builtin.include_tasks: ../tasks/no-check.yml
+
+    - name: "03 | install key on {{ inventory_hostname }}"
+      ansible.builtin.copy:
+        src: "{{ artifact_dir }}/mongo-enc.key"
+        dest: "{{ encryption_key_file }}"
+        owner: mongod
+        group: mongod
+        mode: "0600"
+      no_log: true
+
+    # Hash the DECODED material, not the file. The installed file is base64, and the hash of
+    # record — encryption-key-hash.txt, the DR record and the off-box copy — is the hash of the
+    # MATERIAL, which is how recovery verifies a key. Hashing the file bytes would silently
+    # rewrite that recorded value on the first 03 re-run over a base64 key, leaving two
+    # different hashes for one key at the worst possible moment. The length test fails closed on
+    # a raw or truncated file instead of hashing whatever happens to decode.
+    - name: "03 | key material hashes must be identical on every member"
+      ansible.builtin.shell: |
+        set -e
+        test "$(openssl base64 -d -A -in {{ encryption_key_file }} | wc -c)" -eq {{ encryption_key_bytes }}
+        openssl base64 -d -A -in {{ encryption_key_file }} | sha256sum | awk '{print $1}'
+      register: key_sha
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: "03 | hash equality (a divergent key means divergent data later)"
+      ansible.builtin.assert:
+        that:
+          - (groups['prod_live'] | map('extract', hostvars, ['key_sha', 'stdout']) | map('regex_replace', ' .*$', '') | unique | list | length) == 1
+        fail_msg: "Encryption key hashes differ across members. Stop and fix before any wipe."
+        quiet: true
+      run_once: true
+
+    # ansible.builtin.copy does NOT create the destination's parent directory — it fails with
+    # "Destination directory ... does not exist" when backup_dir/keys has never been made.
+    # file with state=directory is mkdir -p, so it creates backup_dir and backup_dir/keys alike.
+    - name: "03 | ensure the NFS DR directory exists"
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/keys"
+        state: directory
+        mode: "0700"
+      delegate_to: "{{ groups['prod_live'][0] }}"
+      run_once: true
+
+    - name: "03 | DR copy of the key on the NFS share"
+      ansible.builtin.copy:
+        src: "{{ artifact_dir }}/mongo-enc.key"
+        dest: "{{ backup_dir }}/keys/{{ cluster_id }}-mongo-enc.key"
+        mode: "0600"
+        directory_mode: "0700"
+      delegate_to: "{{ groups['prod_live'][0] }}"
+      run_once: true
+      no_log: true
+
+    - name: "03 | DR hash record (recovery is impossible without this key)"
+      ansible.builtin.copy:
+        dest: "{{ artifact_dir }}/encryption-key-hash.txt"
+        mode: "0600"
+        content: |
+          cluster: {{ cluster_id }} ({{ replset_name }})
+          key_path: {{ encryption_key_file }}
+          key_bytes: {{ encryption_key_bytes }}
+          cipher: {{ encryption_cipher }}
+          sha256: {{ hostvars[groups['prod_live'][0]].key_sha.stdout }}
+          dr_copies: 3 nodes ({{ encryption_key_file }}) + NFS {{ backup_dir }}/keys/ + control host {{ artifact_dir }}/mongo-enc.key
+          recorded_at: {{ now(fmt='%Y-%m-%dT%H:%M:%S') }}
+          WARNING: losing this key = losing the data. Back it up off-box, separately from the data backups.
+      delegate_to: localhost
+      run_once: true
+
+    - name: "03 | key hash"
+      ansible.builtin.debug:
+        msg: "Encryption key installed and identical on all 3 members: {{ hostvars[groups['prod_live'][0]].key_sha.stdout }}"
+      run_once: true
